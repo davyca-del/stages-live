@@ -1161,17 +1161,18 @@ function onXossData(e) {
   const hasCrank = (flags & 0x02) !== 0;
   if (!hasCrank) return;
   const hasWheel = (flags & 0x01) !== 0;
-  const offset = hasWheel ? 5 : 1;
+  const offset = hasWheel ? 7 : 1;
   const revs = d.getUint16(offset, true);
   const time = d.getUint16(offset + 2, true);
   const now = Date.now();
+  const stagesActive = (now - lastStagesCrankWall) < 3000;
 
-  if (xossWallTime > 0 && (now - xossWallTime) > 3000) {
+  if (xossWallTime > 0 && (now - xossWallTime) > 3000 && !stagesActive) {
     liveCad = 0;
     rawCadBuffer = [];
   }
 
-  if (xossCrankRevs !== null) {
+  if (xossCrankRevs !== null && !stagesActive) {   // XOSS is fallback only
     const rd = (revs - xossCrankRevs + 65536) % 65536;
     const td = (time - xossCrankTime + 65536) % 65536;
     if (rd > 0 && td > 0) {
@@ -1215,37 +1216,31 @@ function onPowerData(e) {
     ? Math.round(rawPowerBuffer.reduce((a,b) => a+b, 0) / rawPowerBuffer.length)
     : rawPower;
 
-  // SC3 encodes cadence data at offset 4 as:
-  // - uint16 cumulative crank revolutions (offset 4)
-  // - uint16 last crank event time in 1/1024s units (offset 6)
-  // RPM is calculated from the delta between consecutive readings
-  // Only use SC3 cadence if XOSS not connected
-  if (!xossConnected && flags & 0x04) {
-    const revs = d.getUint16(4, true);
-    const time = d.getUint16(8, true);
+  // Standard CPS layout: flags(2) power(2) then optional fields in flag order.
+  // Crank revs (uint16) + last crank event time (uint16, 1/1024 s) when bit 5 set.
+  let o = 4;
+  if (flags & 0x0001) o += 1;   // pedal power balance
+  if (flags & 0x0004) o += 2;   // accumulated torque
+  if (flags & 0x0010) o += 6;   // wheel revs (uint32) + time (uint16)
+  if ((flags & 0x0020) && d.byteLength >= o + 4) {
+    const revs = d.getUint16(o, true);
+    const time = d.getUint16(o + 2, true);
     const now  = Date.now();
-
-    // If no crank movement for 3 real seconds, cadence is zero
-    if (lastCrankWallTime > 0 && (now - lastCrankWallTime) > 3000) {
-      liveCad = 0;
-      rawCadBuffer = [];
-    }
-
     if (cpsCrankRevs !== null) {
-      const rd = (revs - cpsCrankRevs + 65536) % 65536;
-      const td = (time - cpsCrankTime  + 65536) % 65536;
-      if (rd > 0 && td > 0) {
-        const rpm = Math.round((rd / 295) / (td / 1024) * 60);
+      const rd = (revs - cpsCrankRevs) & 0xFFFF;
+      const td = (time - cpsCrankTime) & 0xFFFF;
+      if (rd > 0 && td > 0) {            // duplicate packets have rd=0, td=0 and are skipped
+        const rpm = Math.round(rd / (td / 1024) * 60);
         if (rpm > 0 && rpm < 250) {
-          // Spike rejection — ignore readings >25rpm from current smoothed value
           const spike = liveCad > 0 && Math.abs(rpm - liveCad) > 25;
           if (!spike) {
             rawCadBuffer.push(rpm);
             if (rawCadBuffer.length > CAD_SMOOTH) rawCadBuffer.shift();
             liveCad = Math.round(rawCadBuffer.reduce((a,b) => a+b, 0) / rawCadBuffer.length);
           }
+          lastStagesCrankWall = now;
           lastCrankWallTime = now;
-          log(`Cadence: ${liveCad} rpm (raw=${rpm}${spike?' SPIKE REJECTED':''})`);
+          log(`Cadence (Stages): ${liveCad} rpm (raw=${rpm}${spike?' SPIKE REJECTED':''})`);
         }
       }
     }
@@ -1259,14 +1254,25 @@ function onPowerData(e) {
 let rawCadBuffer = [];
 const CAD_SMOOTH  = 8;
 let   lastCrankWallTime = 0;
+let   lastStagesCrankWall = 0;
+
+// Zero cadence when no fresh crank event from the active source for 3 s
+setInterval(() => {
+  if (liveCad > 0 && Date.now() - Math.max(lastStagesCrankWall, xossWallTime) > 3000) {
+    liveCad = 0; rawCadBuffer = [];
+    updateDisplay();
+  }
+}, 500);
 
 let lastCrankRevs = null, lastCrankTime = null;
 function onCadenceData(e) {
+  const d = e.target.value;
+  if ((Date.now() - lastStagesCrankWall) < 3000) return;
   const flags = d.getUint8(0);
   const hasCrank = (flags & 0x02) !== 0;
   if (!hasCrank) return;
   const hasWheel = (flags & 0x01) !== 0;
-  const offset = hasWheel ? 5 : 1;
+  const offset = hasWheel ? 7 : 1;
   const revs = d.getUint16(offset, true);
   const time = d.getUint16(offset + 2, true);
   if (lastCrankRevs !== null) {
